@@ -1,4 +1,5 @@
-﻿pub const FONT_W: usize = 128;
+﻿#![allow(dead_code)]
+pub const FONT_W: usize = 128;
 pub const FONT_H: usize = 16;
 
 const fn glyph_rows(ch: u8) -> [u8; 8] {

@@ -38,7 +38,7 @@ pub enum NetCommand {
 
 pub enum NetEvent {
     Loaded(PageSummary),
-    Error { tab_index: usize, message: &'static str },
+    Error { tab_index: usize, _message: &'static str },
 }
 
 pub struct NetClient {
@@ -57,7 +57,7 @@ impl NetClient {
                 if blocker.is_blocked_url(&url) {
                     let _ = event_tx.send(NetEvent::Error {
                         tab_index,
-                        message: "blocked",
+                        _message: "blocked",
                     });
                     continue;
                 }
@@ -67,7 +67,7 @@ impl NetClient {
                         let _ = event_tx.send(NetEvent::Loaded(summary));
                     }
                     Err(message) => {
-                        let _ = event_tx.send(NetEvent::Error { tab_index, message });
+                        let _ = event_tx.send(NetEvent::Error { tab_index, _message: message });
                     }
                 }
             }

@@ -1,4 +1,5 @@
-﻿use bytemuck::{Pod, Zeroable};
+﻿pub mod font;
+use bytemuck::{Pod, Zeroable};
 
 pub const DEFAULT_URL: &str = "https://www.google.com";
 pub const MAX_TABS: usize = 16;

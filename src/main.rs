@@ -1,8 +1,11 @@
-﻿mod compositor;
+﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod compositor;
+mod intent;
 mod net;
 mod scheduler;
 
 use compositor::{ClickAction, Compositor, DEFAULT_URL, RectInstance};
+use intent::{IntentRoute, resolve_intent};
 use net::{NetClient, NetEvent};
 use scheduler::{TabScheduler, TabState, WakeSchedule};
 use std::sync::Arc;
@@ -443,9 +446,33 @@ impl ApplicationHandler for NovaApp {
                             self.sync_title();
                         }
                         PhysicalKey::Code(KeyCode::Enter) => {
-                            if let Some((idx, target)) = self.compositor.commit_address_bar() {
-                                self.navigate_tab(idx, &target);
-                            }
+                            if let Some((idx, raw_target)) = self.compositor.commit_address_bar() {
+    match resolve_intent(&raw_target) {
+        IntentRoute::Navigate(url) => {
+            if let Some(tab) = self.compositor.tabs.get_mut(idx) {
+                tab.url = url.clone();
+            }
+            self.navigate_tab(idx, &url);
+        }
+        IntentRoute::CommandHome => {
+            if let Some(tab) = self.compositor.tabs.get_mut(idx) {
+                tab.url = DEFAULT_URL.to_owned();
+            }
+            self.navigate_tab(idx, DEFAULT_URL);
+        }
+        IntentRoute::CommandClearInactive => {
+            self.compositor.clear_inactive_tabs();
+            self.sync_title();
+        }
+        IntentRoute::CommandStats => {
+            let total = self.compositor.tabs.len();
+            let active = self.compositor.active_tab + 1;
+            if let Some(window) = &self.window {
+                let _ = window.set_title(&format!("Nova Stats | Tab {active}/{total} | FPS {:?}", self.scheduler.state));
+            }
+        }
+    }
+}
                         }
                         _ => {
                             if let Some(t) = text
