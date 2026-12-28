@@ -2,7 +2,7 @@
 mod net;
 mod scheduler;
 
-use compositor::{Compositor, RectInstance};
+use compositor::{ClickAction, Compositor, DEFAULT_URL, RectInstance};
 use net::{NetClient, NetEvent};
 use scheduler::{TabScheduler, TabState, WakeSchedule};
 use std::sync::Arc;
@@ -16,7 +16,7 @@ use winit::{
     window::{Window, WindowId},
 };
 
-const BASE_INSTANCE_CAPACITY: usize = 64;
+const BASE_INSTANCE_CAPACITY: usize = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
@@ -67,25 +67,31 @@ impl Default for NovaApp {
 }
 
 impl NovaApp {
+    fn sync_title(&self) {
+        if let Some(window) = &self.window {
+            let idx = self.compositor.active_tab + 1;
+            let total = self.compositor.tabs.len();
+            let url = self.compositor.active_url();
+            let _ = window.set_title(&format!("Nova [{idx}/{total}] - {url}"));
+        }
+    }
+
     fn poll_net_events(&mut self) {
         let mut updated = false;
         while let Ok(ev) = self.net.event_rx.try_recv() {
             updated = true;
             match ev {
                 NetEvent::Loaded(summary) => {
-                    println!(
-                        "[net] tab {} -> HTTP {} ({} cards)",
-                        summary.tab_index, summary.status, summary.card_count
-                    );
                     self.compositor.apply_page_summary(
                         summary.tab_index,
                         summary.status,
                         summary.card_count as usize,
                     );
+                    self.sync_title();
                 }
-                NetEvent::Error { tab_index, message } => {
-                    eprintln!("[net] tab {} error: {}", tab_index, message);
+                NetEvent::Error { tab_index, .. } => {
                     self.compositor.set_tab_error(tab_index);
+                    self.sync_title();
                 }
             }
         }
@@ -97,6 +103,7 @@ impl NovaApp {
     fn navigate_tab(&mut self, tab_index: usize, url: &str) {
         self.compositor.set_tab_loading(tab_index);
         self.net.navigate(tab_index, url);
+        self.sync_title();
     }
 
     fn viewport_size(&self) -> (f32, f32) {
@@ -115,7 +122,7 @@ impl ApplicationHandler for NovaApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             let attrs = Window::default_attributes()
-                .with_title("Nova Browser - Minimal")
+                .with_title("Nova [1/1] - https://www.google.com")
                 .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
             let window = Arc::new(
                 event_loop
@@ -132,7 +139,7 @@ impl ApplicationHandler for NovaApp {
 
             let adapter =
                 pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::LowPower,
+                    power_preference: wgpu::PowerPreference::HighPerformance,
                     compatible_surface: Some(&surface),
                     ..Default::default()
                 }))
@@ -294,7 +301,7 @@ impl ApplicationHandler for NovaApp {
 
         if !self.initial_nav_sent {
             self.initial_nav_sent = true;
-            self.navigate_tab(0, "https://www.google.com");
+            self.navigate_tab(0, DEFAULT_URL);
         }
     }
 
@@ -341,9 +348,13 @@ impl ApplicationHandler for NovaApp {
             WindowEvent::CursorMoved { position, .. } => {
                 let (vw, _) = self.viewport_size();
                 let prev_hover = self.compositor.hover_tab;
+                let prev_close = self.compositor.hover_close;
+                let prev_add = self.compositor.hover_add;
                 self.compositor
                     .on_cursor_move(position.x as f32, position.y as f32, vw);
-                if self.compositor.hover_tab != prev_hover
+                if (self.compositor.hover_tab != prev_hover
+                    || self.compositor.hover_close != prev_close
+                    || self.compositor.hover_add != prev_add)
                     && let Some(window) = &self.window
                 {
                     window.request_redraw();
@@ -356,11 +367,24 @@ impl ApplicationHandler for NovaApp {
             } => {
                 let (vw, _) = self.viewport_size();
                 let [x, y] = self.compositor.cursor_pos;
-                if self.compositor.on_click(x, y, vw).is_some() {
-                    self.scheduler.on_user_input(now);
-                    if let Some(window) = &self.window {
-                        window.request_redraw();
+                match self.compositor.on_click(x, y, vw) {
+                    ClickAction::AddTab(idx) => {
+                        self.navigate_tab(idx, DEFAULT_URL);
+                        self.scheduler.on_user_input(now);
                     }
+                    ClickAction::CloseTab => {
+                        let idx = self.compositor.active_tab;
+                        self.navigate_tab(idx, DEFAULT_URL);
+                        self.scheduler.on_user_input(now);
+                    }
+                    ClickAction::SwitchTab(_) => {
+                        self.sync_title();
+                        self.scheduler.on_user_input(now);
+                    }
+                    ClickAction::None => {}
+                }
+                if let Some(window) = &self.window {
+                    window.request_redraw();
                 }
             }
             WindowEvent::KeyboardInput {
@@ -373,18 +397,23 @@ impl ApplicationHandler for NovaApp {
                 ..
             } => {
                 match physical_key {
-                    PhysicalKey::Code(KeyCode::Digit1) => self.compositor.active_tab = 0,
-                    PhysicalKey::Code(KeyCode::Digit2) => self.compositor.active_tab = 1,
-                    PhysicalKey::Code(KeyCode::Digit3) => self.compositor.active_tab = 2,
-                    PhysicalKey::Code(KeyCode::Digit4) => self.compositor.active_tab = 3,
+                    PhysicalKey::Code(KeyCode::KeyT) | PhysicalKey::Code(KeyCode::KeyN) => {
+                        let idx = self.compositor.add_tab(Some(DEFAULT_URL));
+                        self.navigate_tab(idx, DEFAULT_URL);
+                    }
+                    PhysicalKey::Code(KeyCode::KeyW) => {
+                        let cur = self.compositor.active_tab;
+                        self.compositor.close_tab(cur);
+                        let idx = self.compositor.active_tab;
+                        self.navigate_tab(idx, DEFAULT_URL);
+                    }
                     PhysicalKey::Code(KeyCode::KeyR) => {
-                        let tab = self.compositor.active_tab;
-                        self.navigate_tab(tab, "https://www.google.com");
+                        let idx = self.compositor.active_tab;
+                        let url = self.compositor.active_url().to_owned();
+                        self.navigate_tab(idx, &url);
                     }
                     _ => return,
                 }
-                self.compositor.scroll_y = 0.0;
-                self.compositor.velocity_y = 0.0;
                 self.scheduler.on_user_input(now);
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -433,7 +462,7 @@ impl ApplicationHandler for NovaApp {
             WindowEvent::MouseWheel { delta, .. } => {
                 self.scheduler.on_user_input(now);
                 let y = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y * 40.0,
+                    MouseScrollDelta::LineDelta(_, y) => y * 44.0,
                     MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
                 };
                 self.compositor.on_scroll(y);
@@ -453,31 +482,34 @@ impl ApplicationHandler for NovaApp {
                 self.last_frame = now;
                 self.last_render = now;
 
-                let (_, viewport_h) = self.viewport_size();
-                self.compositor.tick(dt, fps, viewport_h);
+                let (vw, vh) = self.viewport_size();
+                self.compositor.tick(dt, fps, vw, vh);
 
                 if let (Some(window), Some(gpu)) = (&self.window, &mut self.gpu) {
-                    let instances = self.compositor.build_ui_instances(
-                        gpu.config.width as f32,
-                        gpu.config.height as f32,
-                    );
+                    let instances = self.compositor.build_ui_instances(vw, vh);
 
                     if !instances.is_empty() {
                         if gpu.instance_buffer.is_none() || instances.len() > gpu.instance_capacity {
-                            let cap = instances.len().max(BASE_INSTANCE_CAPACITY).next_power_of_two();
+                            let cap = instances
+                                .len()
+                                .max(BASE_INSTANCE_CAPACITY)
+                                .next_power_of_two();
                             if let Some(old) = gpu.instance_buffer.take() {
                                 old.destroy();
                             }
                             gpu.instance_capacity = cap;
-                            gpu.instance_buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                                label: None,
-                                size: (cap * std::mem::size_of::<RectInstance>()) as u64,
-                                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                                mapped_at_creation: false,
-                            }));
+                            gpu.instance_buffer = Some(gpu.device.create_buffer(
+                                &wgpu::BufferDescriptor {
+                                    label: None,
+                                    size: (cap * std::mem::size_of::<RectInstance>()) as u64,
+                                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                                    mapped_at_creation: false,
+                                },
+                            ));
                         }
                         if let Some(buf) = &gpu.instance_buffer {
-                            gpu.queue.write_buffer(buf, 0, bytemuck::cast_slice(&instances));
+                            gpu.queue
+                                .write_buffer(buf, 0, bytemuck::cast_slice(&instances));
                         }
                     }
 
@@ -514,9 +546,9 @@ impl ApplicationHandler for NovaApp {
                                 resolve_target: None,
                                 ops: wgpu::Operations {
                                     load: wgpu::LoadOp::Clear(wgpu::Color {
-                                        r: 0.06,
-                                        g: 0.07,
-                                        b: 0.10,
+                                        r: 0.05,
+                                        g: 0.06,
+                                        b: 0.09,
                                         a: 1.0,
                                     }),
                                     store: wgpu::StoreOp::Store,
