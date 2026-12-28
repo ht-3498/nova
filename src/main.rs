@@ -10,7 +10,7 @@ use std::time::Instant;
 use wgpu::util::DeviceExt;
 use winit::{
     application::ApplicationHandler,
-    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
+    event::{ElementState, Ime, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
     window::{Window, WindowId},
@@ -71,8 +71,12 @@ impl NovaApp {
         if let Some(window) = &self.window {
             let idx = self.compositor.active_tab + 1;
             let total = self.compositor.tabs.len();
-            let url = self.compositor.active_url();
-            let _ = window.set_title(&format!("Nova [{idx}/{total}] - {url}"));
+            let addr = if self.compositor.address_focused {
+                format!("{}|", self.compositor.address_text)
+            } else {
+                self.compositor.active_url().to_owned()
+            };
+            let _ = window.set_title(&format!("Nova [{idx}/{total}] - {addr}"));
         }
     }
 
@@ -129,6 +133,7 @@ impl ApplicationHandler for NovaApp {
                     .create_window(attrs)
                     .expect("failed to create window"),
             );
+            window.set_ime_allowed(true);
 
             let size = window.inner_size();
             let instance =
@@ -345,16 +350,32 @@ impl ApplicationHandler for NovaApp {
         let now = Instant::now();
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Ime(Ime::Commit(text)) => {
+                if self.compositor.address_focused {
+                    self.compositor.append_address_text(&text);
+                    self.sync_title();
+                    self.scheduler.on_user_input(now);
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
             WindowEvent::CursorMoved { position, .. } => {
                 let (vw, _) = self.viewport_size();
                 let prev_hover = self.compositor.hover_tab;
                 let prev_close = self.compositor.hover_close;
                 let prev_add = self.compositor.hover_add;
+                let prev_bar = self.compositor.hover_bar;
+                let prev_home = self.compositor.hover_home;
+                let prev_reload = self.compositor.hover_reload;
                 self.compositor
                     .on_cursor_move(position.x as f32, position.y as f32, vw);
                 if (self.compositor.hover_tab != prev_hover
                     || self.compositor.hover_close != prev_close
-                    || self.compositor.hover_add != prev_add)
+                    || self.compositor.hover_add != prev_add
+                    || self.compositor.hover_bar != prev_bar
+                    || self.compositor.hover_home != prev_home
+                    || self.compositor.hover_reload != prev_reload)
                     && let Some(window) = &self.window
                 {
                     window.request_redraw();
@@ -377,11 +398,24 @@ impl ApplicationHandler for NovaApp {
                         self.navigate_tab(idx, DEFAULT_URL);
                         self.scheduler.on_user_input(now);
                     }
-                    ClickAction::SwitchTab(_) => {
+                    ClickAction::SwitchTab(_) | ClickAction::FocusAddressBar => {
                         self.sync_title();
                         self.scheduler.on_user_input(now);
                     }
-                    ClickAction::None => {}
+                    ClickAction::Reload => {
+                        let idx = self.compositor.active_tab;
+                        let url = self.compositor.active_url().to_owned();
+                        self.navigate_tab(idx, &url);
+                        self.scheduler.on_user_input(now);
+                    }
+                    ClickAction::GoHome => {
+                        let idx = self.compositor.active_tab;
+                        self.navigate_tab(idx, DEFAULT_URL);
+                        self.scheduler.on_user_input(now);
+                    }
+                    ClickAction::None => {
+                        self.sync_title();
+                    }
                 }
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -392,11 +426,48 @@ impl ApplicationHandler for NovaApp {
                     KeyEvent {
                         state: ElementState::Pressed,
                         physical_key,
+                        ref text,
                         ..
                     },
                 ..
             } => {
+                if self.compositor.address_focused {
+                    match physical_key {
+                        PhysicalKey::Code(KeyCode::Escape) => {
+                            self.compositor.address_focused = false;
+                            self.compositor.sync_address_to_active();
+                            self.sync_title();
+                        }
+                        PhysicalKey::Code(KeyCode::Backspace) => {
+                            self.compositor.backspace_address_text();
+                            self.sync_title();
+                        }
+                        PhysicalKey::Code(KeyCode::Enter) => {
+                            if let Some((idx, target)) = self.compositor.commit_address_bar() {
+                                self.navigate_tab(idx, &target);
+                            }
+                        }
+                        _ => {
+                            if let Some(t) = text
+                                && !t.chars().any(|c| c.is_control())
+                            {
+                                self.compositor.append_address_text(t);
+                                self.sync_title();
+                            }
+                        }
+                    }
+                    self.scheduler.on_user_input(now);
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                    return;
+                }
+
                 match physical_key {
+                    PhysicalKey::Code(KeyCode::Slash) => {
+                        self.compositor.focus_address_bar();
+                        self.sync_title();
+                    }
                     PhysicalKey::Code(KeyCode::KeyT) | PhysicalKey::Code(KeyCode::KeyN) => {
                         let idx = self.compositor.add_tab(Some(DEFAULT_URL));
                         self.navigate_tab(idx, DEFAULT_URL);
