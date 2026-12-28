@@ -1,0 +1,560 @@
+﻿mod compositor;
+mod net;
+mod scheduler;
+
+use compositor::{Compositor, RectInstance};
+use net::{NetClient, NetEvent};
+use scheduler::{TabScheduler, TabState, WakeSchedule};
+use std::sync::Arc;
+use std::time::Instant;
+use wgpu::util::DeviceExt;
+use winit::{
+    application::ApplicationHandler,
+    event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+    keyboard::{KeyCode, PhysicalKey},
+    window::{Window, WindowId},
+};
+
+const BASE_INSTANCE_CAPACITY: usize = 64;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ScreenUniform {
+    viewport_size: [f32; 2],
+    _pad: [f32; 2],
+}
+
+struct GpuState {
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    ui_pipeline: wgpu::RenderPipeline,
+    screen_buffer: wgpu::Buffer,
+    screen_bind_group: wgpu::BindGroup,
+    instance_buffer: Option<wgpu::Buffer>,
+    instance_capacity: usize,
+}
+
+struct NovaApp {
+    window: Option<Arc<Window>>,
+    gpu: Option<GpuState>,
+    compositor: Compositor,
+    scheduler: TabScheduler,
+    net: NetClient,
+    initial_nav_sent: bool,
+    focused: bool,
+    last_frame: Instant,
+    last_render: Instant,
+}
+
+impl Default for NovaApp {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            window: None,
+            gpu: None,
+            compositor: Compositor::default(),
+            scheduler: TabScheduler::default(),
+            net: NetClient::spawn(),
+            initial_nav_sent: false,
+            focused: true,
+            last_frame: now,
+            last_render: now,
+        }
+    }
+}
+
+impl NovaApp {
+    fn poll_net_events(&mut self) {
+        let mut updated = false;
+        while let Ok(ev) = self.net.event_rx.try_recv() {
+            updated = true;
+            match ev {
+                NetEvent::Loaded(summary) => {
+                    println!(
+                        "[net] tab {} -> HTTP {} ({} cards)",
+                        summary.tab_index, summary.status, summary.card_count
+                    );
+                    self.compositor.apply_page_summary(
+                        summary.tab_index,
+                        summary.status,
+                        summary.card_count as usize,
+                    );
+                }
+                NetEvent::Error { tab_index, message } => {
+                    eprintln!("[net] tab {} error: {}", tab_index, message);
+                    self.compositor.set_tab_error(tab_index);
+                }
+            }
+        }
+        if updated && let Some(window) = &self.window {
+            window.request_redraw();
+        }
+    }
+
+    fn navigate_tab(&mut self, tab_index: usize, url: &str) {
+        self.compositor.set_tab_loading(tab_index);
+        self.net.navigate(tab_index, url);
+    }
+
+    fn viewport_size(&self) -> (f32, f32) {
+        if let Some(gpu) = &self.gpu {
+            (gpu.config.width as f32, gpu.config.height as f32)
+        } else if let Some(window) = &self.window {
+            let s = window.inner_size();
+            (s.width.max(1) as f32, s.height.max(1) as f32)
+        } else {
+            (1200.0, 800.0)
+        }
+    }
+}
+
+impl ApplicationHandler for NovaApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_none() {
+            let attrs = Window::default_attributes()
+                .with_title("Nova Browser - Minimal")
+                .with_inner_size(winit::dpi::LogicalSize::new(1200.0, 800.0));
+            let window = Arc::new(
+                event_loop
+                    .create_window(attrs)
+                    .expect("failed to create window"),
+            );
+
+            let size = window.inner_size();
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+            let surface = instance
+                .create_surface(window.clone())
+                .expect("failed to create surface");
+
+            let adapter =
+                pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: Some(&surface),
+                    ..Default::default()
+                }))
+                .expect("no suitable GPU adapter");
+
+            let (device, queue) = pollster::block_on(adapter.request_device(
+                &wgpu::DeviceDescriptor::default(),
+            ))
+            .expect("failed to create GPU device");
+
+            let caps = surface.get_capabilities(&adapter);
+            let format = caps
+                .formats
+                .iter()
+                .copied()
+                .find(|f| {
+                    matches!(
+                        f,
+                        wgpu::TextureFormat::Bgra8UnormSrgb | wgpu::TextureFormat::Rgba8UnormSrgb
+                    )
+                })
+                .unwrap_or(caps.formats[0]);
+
+            let width = size.width.max(1);
+            let height = size.height.max(1);
+
+            let config = wgpu::SurfaceConfiguration {
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                format,
+                width,
+                height,
+                present_mode: wgpu::PresentMode::AutoVsync,
+                alpha_mode: caps.alpha_modes[0],
+                view_formats: vec![],
+                desired_maximum_frame_latency: 2,
+                color_space: wgpu::SurfaceColorSpace::Auto,
+            };
+            surface.configure(&device, &config);
+
+            let screen_uniform = ScreenUniform {
+                viewport_size: [width as f32, height as f32],
+                _pad: [0.0, 0.0],
+            };
+            let screen_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::bytes_of(&screen_uniform),
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            });
+
+            let bind_group_layout =
+                device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                    label: None,
+                    entries: &[wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    }],
+                });
+
+            let screen_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &bind_group_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: screen_buffer.as_entire_binding(),
+                }],
+            });
+
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&bind_group_layout)],
+                immediate_size: 0,
+            });
+
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl(include_str!("compositor/ui.wgsl").into()),
+            });
+
+            let instance_buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: (BASE_INSTANCE_CAPACITY * std::mem::size_of::<RectInstance>()) as u64,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+
+            let ui_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<RectInstance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                offset: 0,
+                                shader_location: 0,
+                                format: wgpu::VertexFormat::Float32x2,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 8,
+                                shader_location: 1,
+                                format: wgpu::VertexFormat::Float32x2,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 16,
+                                shader_location: 2,
+                                format: wgpu::VertexFormat::Float32,
+                            },
+                            wgpu::VertexAttribute {
+                                offset: 24,
+                                shader_location: 3,
+                                format: wgpu::VertexFormat::Float32x4,
+                            },
+                        ],
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+            self.window = Some(window);
+            self.gpu = Some(GpuState {
+                surface,
+                device,
+                queue,
+                config,
+                ui_pipeline,
+                screen_buffer,
+                screen_bind_group,
+                instance_buffer,
+                instance_capacity: BASE_INSTANCE_CAPACITY,
+            });
+        }
+
+        if !self.initial_nav_sent {
+            self.initial_nav_sent = true;
+            self.navigate_tab(0, "https://www.google.com");
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.poll_net_events();
+
+        let now = Instant::now();
+        let froze_now = self.scheduler.poll_freeze(now);
+
+        if froze_now || self.scheduler.state == TabState::Frozen {
+            self.compositor.clear_inactive_tabs();
+            if let Some(gpu) = &mut self.gpu
+                && let Some(buf) = gpu.instance_buffer.take()
+            {
+                buf.destroy();
+                gpu.instance_capacity = 0;
+            }
+        }
+
+        let animating =
+            self.compositor.is_animating() || matches!(self.scheduler.state, TabState::Active);
+
+        match self.scheduler.next_wake(now, self.last_render, animating) {
+            WakeSchedule::WaitForever => {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            WakeSchedule::WaitUntil(deadline) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+                if !froze_now
+                    && self.scheduler.state != TabState::Frozen
+                    && deadline <= now
+                    && let Some(window) = &self.window
+                {
+                    window.request_redraw();
+                }
+            }
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let now = Instant::now();
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CursorMoved { position, .. } => {
+                let (vw, _) = self.viewport_size();
+                let prev_hover = self.compositor.hover_tab;
+                self.compositor
+                    .on_cursor_move(position.x as f32, position.y as f32, vw);
+                if self.compositor.hover_tab != prev_hover
+                    && let Some(window) = &self.window
+                {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let (vw, _) = self.viewport_size();
+                let [x, y] = self.compositor.cursor_pos;
+                if self.compositor.on_click(x, y, vw).is_some() {
+                    self.scheduler.on_user_input(now);
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        state: ElementState::Pressed,
+                        physical_key,
+                        ..
+                    },
+                ..
+            } => {
+                match physical_key {
+                    PhysicalKey::Code(KeyCode::Digit1) => self.compositor.active_tab = 0,
+                    PhysicalKey::Code(KeyCode::Digit2) => self.compositor.active_tab = 1,
+                    PhysicalKey::Code(KeyCode::Digit3) => self.compositor.active_tab = 2,
+                    PhysicalKey::Code(KeyCode::Digit4) => self.compositor.active_tab = 3,
+                    PhysicalKey::Code(KeyCode::KeyR) => {
+                        let tab = self.compositor.active_tab;
+                        self.navigate_tab(tab, "https://www.google.com");
+                    }
+                    _ => return,
+                }
+                self.compositor.scroll_y = 0.0;
+                self.compositor.velocity_y = 0.0;
+                self.scheduler.on_user_input(now);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::Focused(focused) => {
+                self.focused = focused;
+                self.scheduler.on_focus(focused, now);
+                if focused {
+                    self.last_frame = now;
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.scheduler.on_occluded(occluded, self.focused, now);
+                if !occluded {
+                    self.last_frame = now;
+                    if let Some(window) = &self.window {
+                        window.request_redraw();
+                    }
+                }
+            }
+            WindowEvent::Resized(new_size) => {
+                self.scheduler.on_user_input(now);
+                if let Some(gpu) = &mut self.gpu
+                    && new_size.width > 0
+                    && new_size.height > 0
+                {
+                    gpu.config.width = new_size.width;
+                    gpu.config.height = new_size.height;
+                    gpu.surface.configure(&gpu.device, &gpu.config);
+
+                    let screen_uniform = ScreenUniform {
+                        viewport_size: [new_size.width as f32, new_size.height as f32],
+                        _pad: [0.0, 0.0],
+                    };
+                    gpu.queue.write_buffer(
+                        &gpu.screen_buffer,
+                        0,
+                        bytemuck::bytes_of(&screen_uniform),
+                    );
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                self.scheduler.on_user_input(now);
+                let y = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y * 40.0,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32,
+                };
+                self.compositor.on_scroll(y);
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.poll_net_events();
+                self.scheduler.poll_freeze(now);
+                let fps = self.scheduler.state.target_fps();
+                if fps == 0 {
+                    return;
+                }
+
+                let dt = (now - self.last_frame).as_secs_f32().min(0.05);
+                self.last_frame = now;
+                self.last_render = now;
+
+                let (_, viewport_h) = self.viewport_size();
+                self.compositor.tick(dt, fps, viewport_h);
+
+                if let (Some(window), Some(gpu)) = (&self.window, &mut self.gpu) {
+                    let instances = self.compositor.build_ui_instances(
+                        gpu.config.width as f32,
+                        gpu.config.height as f32,
+                    );
+
+                    if !instances.is_empty() {
+                        if gpu.instance_buffer.is_none() || instances.len() > gpu.instance_capacity {
+                            let cap = instances.len().max(BASE_INSTANCE_CAPACITY).next_power_of_two();
+                            if let Some(old) = gpu.instance_buffer.take() {
+                                old.destroy();
+                            }
+                            gpu.instance_capacity = cap;
+                            gpu.instance_buffer = Some(gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: None,
+                                size: (cap * std::mem::size_of::<RectInstance>()) as u64,
+                                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            }));
+                        }
+                        if let Some(buf) = &gpu.instance_buffer {
+                            gpu.queue.write_buffer(buf, 0, bytemuck::cast_slice(&instances));
+                        }
+                    }
+
+                    let (surface_texture, needs_reconfigure) =
+                        match gpu.surface.get_current_texture() {
+                            wgpu::CurrentSurfaceTexture::Success(tex) => (tex, false),
+                            wgpu::CurrentSurfaceTexture::Suboptimal(tex) => (tex, true),
+                            wgpu::CurrentSurfaceTexture::Outdated
+                            | wgpu::CurrentSurfaceTexture::Lost => {
+                                gpu.surface.configure(&gpu.device, &gpu.config);
+                                window.request_redraw();
+                                return;
+                            }
+                            wgpu::CurrentSurfaceTexture::Timeout
+                            | wgpu::CurrentSurfaceTexture::Occluded
+                            | wgpu::CurrentSurfaceTexture::Validation => {
+                                window.request_redraw();
+                                return;
+                            }
+                        };
+
+                    let view = surface_texture
+                        .texture
+                        .create_view(&wgpu::TextureViewDescriptor::default());
+                    let mut encoder = gpu
+                        .device
+                        .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+
+                    {
+                        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                            label: None,
+                            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                view: &view,
+                                resolve_target: None,
+                                ops: wgpu::Operations {
+                                    load: wgpu::LoadOp::Clear(wgpu::Color {
+                                        r: 0.06,
+                                        g: 0.07,
+                                        b: 0.10,
+                                        a: 1.0,
+                                    }),
+                                    store: wgpu::StoreOp::Store,
+                                },
+                                depth_slice: None,
+                            })],
+                            depth_stencil_attachment: None,
+                            timestamp_writes: None,
+                            occlusion_query_set: None,
+                            multiview_mask: None,
+                        });
+
+                        if !instances.is_empty()
+                            && let Some(buf) = &gpu.instance_buffer
+                        {
+                            pass.set_pipeline(&gpu.ui_pipeline);
+                            pass.set_bind_group(0, &gpu.screen_bind_group, &[]);
+                            pass.set_vertex_buffer(0, buf.slice(..));
+                            pass.draw(0..6, 0..instances.len() as u32);
+                        }
+                    }
+
+                    gpu.queue.submit(std::iter::once(encoder.finish()));
+                    window.pre_present_notify();
+                    gpu.queue.present(surface_texture);
+
+                    if needs_reconfigure {
+                        gpu.surface.configure(&gpu.device, &gpu.config);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main() {
+    let event_loop = EventLoop::new().expect("failed to create event loop");
+    let mut app = NovaApp::default();
+    event_loop.run_app(&mut app).expect("app run failed");
+}

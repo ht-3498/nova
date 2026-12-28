@@ -1,0 +1,18 @@
+﻿[package]
+name = "nova-browser"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
+wgpu = { version = "31", default-features = false, features = ["wgsl", "dx12", "vulkan"] }
+pollster = "0.3"
+bytemuck = { version = "1", features = ["derive"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
