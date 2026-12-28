@@ -1,4 +1,5 @@
-﻿pub mod font;
+﻿pub mod glyph_batch;
+pub mod font;
 use bytemuck::{Pod, Zeroable};
 
 pub const DEFAULT_URL: &str = "https://www.google.com";
