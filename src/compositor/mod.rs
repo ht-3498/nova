@@ -1,9 +1,5 @@
-﻿pub mod glyph_batch;
-pub mod font;
-use bytemuck::{Pod, Zeroable};
-
-pub const DEFAULT_URL: &str = "https://www.google.com";
-pub const MAX_TABS: usize = 16;
+﻿use bytemuck::{Pod, Zeroable};
+use std::time::{Duration, Instant};
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
@@ -12,6 +8,16 @@ pub struct RectInstance {
     pub size: [f32; 2],
     pub radius: f32,
     pub _pad: f32,
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+pub struct GlyphInstance {
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub uv_min: [f32; 2],
+    pub uv_max: [f32; 2],
     pub color: [f32; 4],
 }
 
@@ -29,610 +35,590 @@ impl Default for TabLoadStatus {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TabEntry {
-    pub url: String,
-    pub status: TabLoadStatus,
-    pub card_count: usize,
-    pub scroll_y: f32,
-    pub velocity_y: f32,
-    pub open_anim: f32,
-    pub progress: f32,
-}
+pub const TAB_BAR_H: f32 = 52.0;
+pub const URL_BAR_Y: f32 = 56.0;
+pub const URL_BAR_H: f32 = 40.0;
+pub const CHROME_H: f32 = URL_BAR_Y + URL_BAR_H;
+pub const GOOGLE_HOME: &str = "https://www.google.com";
+const GAP: f32 = 8.0;
+const PLUS_W: f32 = 34.0;
+const PLUS_H: f32 = 34.0;
+const PLUS_Y: f32 = 10.0;
+const BADGE_W: f32 = 104.0;
+const URL_MARGIN: f32 = 16.0;
 
-impl TabEntry {
-    pub fn new(url: impl Into<String>) -> Self {
-        Self {
-            url: url.into(),
-            status: TabLoadStatus::Idle,
-            card_count: 6,
-            scroll_y: 0.0,
-            velocity_y: 0.0,
-            open_anim: 0.0,
-            progress: 0.15,
+pub fn build_ascii_atlas_r8() -> (u32, u32, Vec<u8>) {
+    let cols = 16u32;
+    let rows = 6u32;
+    let gw = 5u32;
+    let gh = 7u32;
+    let w = cols * gw;
+    let h = rows * gh;
+    let mut data = vec![0u8; (w * h) as usize];
+    for ch in 32u8..=127u8 {
+        let idx = (ch - 32) as u32;
+        let gx = idx % cols;
+        let gy = idx / cols;
+        let pat = glyph_rows_5x7(ch);
+        for (r, bits) in pat.iter().enumerate() {
+            for c in 0..5u32 {
+                if (bits & (1 << (4 - c))) != 0 {
+                    let x = gx * gw + c;
+                    let y = gy * gh + r as u32;
+                    data[(y * w + x) as usize] = 255;
+                }
+            }
         }
     }
+    (w, h, data)
+}
+
+fn glyph_rows_5x7(ch: u8) -> [u8; 7] {
+    match ch {
+        b'A' => [0x0E,0x11,0x11,0x1F,0x11,0x11,0x11], b'B' => [0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E],
+        b'C' => [0x0E,0x11,0x10,0x10,0x10,0x11,0x0E], b'D' => [0x1C,0x12,0x11,0x11,0x11,0x12,0x1C],
+        b'E' => [0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F], b'F' => [0x1F,0x10,0x10,0x1E,0x10,0x10,0x10],
+        b'G' => [0x0E,0x11,0x10,0x17,0x11,0x11,0x0F], b'H' => [0x11,0x11,0x11,0x1F,0x11,0x11,0x11],
+        b'I' => [0x0E,0x04,0x04,0x04,0x04,0x04,0x0E], b'J' => [0x07,0x02,0x02,0x02,0x12,0x12,0x0C],
+        b'K' => [0x11,0x12,0x14,0x18,0x14,0x12,0x11], b'L' => [0x10,0x10,0x10,0x10,0x10,0x10,0x1F],
+        b'M' => [0x11,0x1B,0x15,0x15,0x11,0x11,0x11], b'N' => [0x11,0x19,0x15,0x13,0x11,0x11,0x11],
+        b'O' => [0x0E,0x11,0x11,0x11,0x11,0x11,0x0E], b'P' => [0x1E,0x11,0x11,0x1E,0x10,0x10,0x10],
+        b'Q' => [0x0E,0x11,0x11,0x11,0x15,0x12,0x0D], b'R' => [0x1E,0x11,0x11,0x1E,0x14,0x12,0x11],
+        b'S' => [0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E], b'T' => [0x1F,0x04,0x04,0x04,0x04,0x04,0x04],
+        b'U' => [0x11,0x11,0x11,0x11,0x11,0x11,0x0E], b'V' => [0x11,0x11,0x11,0x11,0x11,0x0A,0x04],
+        b'W' => [0x11,0x11,0x11,0x15,0x15,0x1B,0x11], b'X' => [0x11,0x11,0x0A,0x04,0x0A,0x11,0x11],
+        b'Y' => [0x11,0x11,0x0A,0x04,0x04,0x04,0x04], b'Z' => [0x1F,0x01,0x02,0x04,0x08,0x10,0x1F],
+        b'0' => [0x0E,0x13,0x15,0x15,0x19,0x11,0x0E], b'1' => [0x04,0x0C,0x04,0x04,0x04,0x04,0x0E],
+        b'2' => [0x0E,0x11,0x01,0x06,0x08,0x10,0x1F], b'3' => [0x1E,0x01,0x01,0x0E,0x01,0x01,0x1E],
+        b'4' => [0x02,0x06,0x0A,0x12,0x1F,0x02,0x02], b'5' => [0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E],
+        b'6' => [0x06,0x08,0x10,0x1E,0x11,0x11,0x0E], b'7' => [0x1F,0x01,0x02,0x04,0x08,0x08,0x08],
+        b'8' => [0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E], b'9' => [0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C],
+        b':' => [0x00,0x04,0x04,0x00,0x04,0x04,0x00], b'/' => [0x01,0x02,0x02,0x04,0x08,0x08,0x10],
+        b'\\' => [0x10,0x08,0x08,0x04,0x02,0x02,0x01], b'.' => [0x00,0x00,0x00,0x00,0x00,0x0C,0x0C],
+        b',' => [0x00,0x00,0x00,0x00,0x04,0x04,0x08], b';' => [0x00,0x04,0x04,0x00,0x04,0x04,0x08],
+        b'-' => [0x00,0x00,0x00,0x1F,0x00,0x00,0x00], b'_' => [0x00,0x00,0x00,0x00,0x00,0x00,0x1F],
+        b'+' => [0x00,0x04,0x04,0x1F,0x04,0x04,0x00], b'*' => [0x00,0x15,0x0E,0x1F,0x0E,0x15,0x00],
+        b'?' => [0x0E,0x11,0x01,0x06,0x04,0x00,0x04], b'!' => [0x04,0x04,0x04,0x04,0x04,0x00,0x04],
+        b'=' => [0x00,0x00,0x1F,0x00,0x1F,0x00,0x00], b'&' => [0x0C,0x12,0x14,0x08,0x15,0x12,0x0D],
+        b'@' => [0x0E,0x11,0x17,0x15,0x17,0x10,0x0E], b'%' => [0x18,0x19,0x02,0x04,0x08,0x13,0x03],
+        b'$' => [0x04,0x0F,0x14,0x0E,0x05,0x1E,0x04], b'^' => [0x04,0x0A,0x11,0x00,0x00,0x00,0x00],
+        b'~' => [0x00,0x00,0x08,0x15,0x02,0x00,0x00], b'\'' => [0x04,0x04,0x08,0x00,0x00,0x00,0x00],
+        b'"' => [0x0A,0x0A,0x00,0x00,0x00,0x00,0x00], b'<' => [0x02,0x04,0x08,0x10,0x08,0x04,0x02],
+        b'>' => [0x08,0x04,0x02,0x01,0x02,0x04,0x08], b'(' => [0x02,0x04,0x08,0x08,0x08,0x04,0x02],
+        b')' => [0x08,0x04,0x02,0x02,0x02,0x04,0x08], b'[' => [0x0E,0x08,0x08,0x08,0x08,0x08,0x0E],
+        b']' => [0x0E,0x02,0x02,0x02,0x02,0x02,0x0E], b'|' => [0x04,0x04,0x04,0x04,0x04,0x04,0x04],
+        b'#' => [0x0A,0x1F,0x0A,0x0A,0x1F,0x0A,0x00], b' ' => [0x00,0x00,0x00,0x00,0x00,0x00,0x00],
+        c if c.is_ascii_lowercase() => glyph_rows_5x7(c.to_ascii_uppercase()),
+        _ => [0x1F,0x11,0x11,0x11,0x11,0x11,0x1F],
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TabItem {
+    pub id: u64,
+    pub url: String,
+    pub title: String,
+    pub status: TabLoadStatus,
+    pub discarded: bool,
+    pub closing: bool,
+    pub last_active: Instant,
+    pub loading_until: Option<Instant>,
+    pub anim_x: f32,
+    pub anim_w: f32,
+    pub anim_open: f32,
+    pub anim_hover: f32,
+    pub anim_close_hover: f32,
+    pub initialized: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClickAction {
+    TabSwitched(u64),
+    TabClose(u64),
+    NewTab,
+    UrlBarFocused,
     None,
-    AddTab(usize),
-    CloseTab,
-    SwitchTab(usize),
-    FocusAddressBar,
-    Reload,
-    GoHome,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseResult {
+    Ignored,
+    ResetLastTab(u64),
+    Closed(u64),
+    ClosedAndSwitched { closed: u64, active: u64 },
+}
+
 pub struct Compositor {
-    pub tabs: Vec<TabEntry>,
-    pub active_tab: usize,
-    pub hover_tab: Option<usize>,
-    pub hover_close: Option<usize>,
-    pub hover_add: bool,
-    pub hover_bar: bool,
-    pub hover_reload: bool,
-    pub hover_home: bool,
-    pub address_focused: bool,
-    pub address_text: String,
+    next_id: u64,
+    pub tabs: Vec<TabItem>,
+    pub active_tab_id: u64,
+    pub hover_tab_id: Option<u64>,
+    pub hover_close_id: Option<u64>,
+    pub hover_plus: bool,
+    pub hover_url_bar: bool,
     pub cursor_pos: [f32; 2],
-    pub indicator_x: f32,
-    pub indicator_w: f32,
-    pub pulse_phase: f32,
+    pub url_input: String,
+    pub url_focused: bool,
+    active_pill_x: f32,
+    active_pill_w: f32,
+    plus_anim_x: f32,
+    plus_hover_anim: f32,
+    url_hover_anim: f32,
+    url_focus_anim: f32,
+    cursor_blink_phase: f32,
+    loading_phase: f32,
+    animating: bool,
+    rect_buf: Vec<RectInstance>,
+    glyph_buf: Vec<GlyphInstance>,
 }
 
 impl Default for Compositor {
     fn default() -> Self {
+        let now = Instant::now();
+        let first = TabItem {
+            id: 1,
+            url: GOOGLE_HOME.into(),
+            title: "Google".into(),
+            status: TabLoadStatus::Loading,
+            discarded: false,
+            closing: false,
+            last_active: now,
+            loading_until: Some(now + Duration::from_millis(800)),
+            anim_x: GAP,
+            anim_w: 240.0,
+            anim_open: 1.0,
+            anim_hover: 0.0,
+            anim_close_hover: 0.0,
+            initialized: true,
+        };
         Self {
-            tabs: vec![TabEntry::new(DEFAULT_URL)],
-            active_tab: 0,
-            hover_tab: None,
-            hover_close: None,
-            hover_add: false,
-            hover_bar: false,
-            hover_reload: false,
-            hover_home: false,
-            address_focused: false,
-            address_text: DEFAULT_URL.to_owned(),
+            next_id: 2,
+            tabs: vec![first],
+            active_tab_id: 1,
+            hover_tab_id: None,
+            hover_close_id: None,
+            hover_plus: false,
+            hover_url_bar: false,
             cursor_pos: [0.0, 0.0],
-            indicator_x: 10.0,
-            indicator_w: 220.0,
-            pulse_phase: 0.0,
+            url_input: GOOGLE_HOME.into(),
+            url_focused: false,
+            active_pill_x: GAP,
+            active_pill_w: 240.0,
+            plus_anim_x: GAP + 240.0 + GAP,
+            plus_hover_anim: 0.0,
+            url_hover_anim: 0.0,
+            url_focus_anim: 0.0,
+            cursor_blink_phase: 0.0,
+            loading_phase: 0.0,
+            animating: true,
+            rect_buf: Vec::with_capacity(48),
+            glyph_buf: Vec::with_capacity(512),
         }
     }
-}
-
-struct ChromeLayout {
-    tab_bar_h: f32,
-    nav_bar_h: f32,
-    home_rect: [f32; 4],
-    reload_rect: [f32; 4],
-    address_rect: [f32; 4],
-    add_rect: [f32; 4],
-    tab_rects: Vec<[f32; 4]>,
-    close_rects: Vec<[f32; 4]>,
-}
-
-pub fn normalize_navigation_input(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return DEFAULT_URL.to_owned();
-    }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return trimmed.to_owned();
-    }
-    let has_space = trimmed.contains(char::is_whitespace);
-    let looks_like_host = !has_space
-        && (trimmed.contains('.') || trimmed.starts_with("localhost"))
-        && !trimmed.starts_with('?');
-    if looks_like_host {
-        return format!("https://{trimmed}");
-    }
-    let encoded: String = trimmed
-        .bytes()
-        .flat_map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                vec![b as char]
-            }
-            b' ' => vec!['+'],
-            _ => format!("%{b:02X}").chars().collect(),
-        })
-        .collect();
-    format!("https://www.google.com/search?q={encoded}")
 }
 
 impl Compositor {
-    pub fn active_url(&self) -> &str {
-        self.tabs
-            .get(self.active_tab)
-            .map(|t| t.url.as_str())
-            .unwrap_or(DEFAULT_URL)
+    pub fn is_animating(&self) -> bool { self.animating }
+    pub fn open_tab_count(&self) -> usize { self.tabs.iter().filter(|t| !t.closing).count().max(1) }
+    pub fn active_tab(&self) -> Option<&TabItem> { self.tabs.iter().find(|t| t.id == self.active_tab_id && !t.closing) }
+    pub fn tab_by_id(&self, id: u64) -> Option<&TabItem> { self.tabs.iter().find(|t| t.id == id && !t.closing) }
+    pub fn tab_id_at_number(&self, one_based: usize) -> Option<u64> {
+        self.tabs.iter().filter(|t| !t.closing).nth(one_based.checked_sub(1)?).map(|t| t.id)
+    }
+    pub fn current_tab_url(&self) -> &str { self.active_tab().map(|t| t.url.as_str()).unwrap_or(GOOGLE_HOME) }
+
+    pub fn add_tab(&mut self, url: &str, title: &str, now: Instant) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let spawn_x = self.plus_anim_x;
+        self.tabs.push(TabItem {
+            id, url: url.into(), title: title.into(), status: TabLoadStatus::Loading,
+            discarded: false, closing: false, last_active: now,
+            loading_until: Some(now + Duration::from_millis(800)),
+            anim_x: spawn_x, anim_w: 18.0, anim_open: 0.0, anim_hover: 0.0, anim_close_hover: 0.0, initialized: false,
+        });
+        self.active_tab_id = id;
+        self.url_input = url.into();
+        self.url_focused = false;
+        self.animating = true;
+        id
     }
 
-    pub fn sync_address_to_active(&mut self) {
-        self.address_text = self.active_url().to_owned();
+    pub fn select_tab(&mut self, id: u64, now: Instant) -> bool {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && !t.closing) {
+            self.active_tab_id = id;
+            tab.last_active = now;
+            self.url_input = tab.url.clone();
+            self.url_focused = false;
+            self.animating = true;
+            true
+        } else { false }
     }
 
-    pub fn focus_address_bar(&mut self) {
-        self.address_focused = true;
-        self.address_text = self.active_url().to_owned();
-    }
-
-    pub fn commit_address_bar(&mut self) -> Option<(usize, String)> {
-        let target = normalize_navigation_input(&self.address_text);
-        self.address_focused = false;
-        self.address_text = target.clone();
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.url = target.clone();
-            tab.progress = 0.25;
-            return Some((self.active_tab, target));
+    pub fn request_close_tab(&mut self, id: u64, now: Instant) -> CloseResult {
+        let open_ids: Vec<u64> = self.tabs.iter().filter(|t| !t.closing).map(|t| t.id).collect();
+        let Some(pos) = open_ids.iter().position(|&x| x == id) else { return CloseResult::Ignored; };
+        if open_ids.len() == 1 {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
+                tab.url = GOOGLE_HOME.into(); tab.title = "Google".into(); tab.status = TabLoadStatus::Loading;
+                tab.discarded = false; tab.last_active = now; tab.loading_until = Some(now + Duration::from_millis(800));
+            }
+            self.url_input = GOOGLE_HOME.into(); self.url_focused = false; self.animating = true;
+            return CloseResult::ResetLastTab(id);
         }
-        None
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) { tab.closing = true; tab.loading_until = None; }
+        self.animating = true;
+        if self.active_tab_id == id {
+            let next_active = if pos + 1 < open_ids.len() { open_ids[pos + 1] } else { open_ids[pos - 1] };
+            self.select_tab(next_active, now);
+            CloseResult::ClosedAndSwitched { closed: id, active: next_active }
+        } else { CloseResult::Closed(id) }
     }
 
-    pub fn append_address_text(&mut self, text: &str) {
-        if !self.address_focused {
-            return;
+    pub fn set_tab_loading(&mut self, id: u64, now: Instant) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && !t.closing) {
+            tab.status = TabLoadStatus::Loading; tab.discarded = false; tab.last_active = now;
+            tab.loading_until = Some(now + Duration::from_millis(850)); self.animating = true;
         }
+    }
+
+    pub fn set_tab_url_navigated(&mut self, id: u64, url: String, now: Instant) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && !t.closing) {
+            tab.url = url.clone(); tab.discarded = false; tab.status = TabLoadStatus::Loading;
+            tab.loading_until = Some(now + Duration::from_millis(650));
+            if id == self.active_tab_id && !self.url_focused { self.url_input = url; }
+            self.animating = true;
+        }
+    }
+
+    pub fn set_tab_title(&mut self, id: u64, title: String) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && !t.closing) {
+            if !title.trim().is_empty() { tab.title = title; }
+            if matches!(tab.status, TabLoadStatus::Loading) { tab.status = TabLoadStatus::Loaded(200); tab.loading_until = None; }
+            self.animating = true;
+        }
+    }
+
+    pub fn set_tab_error(&mut self, id: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && !t.closing) {
+            tab.status = TabLoadStatus::Error; tab.loading_until = None; self.animating = true;
+        }
+    }
+
+    pub fn mark_tab_discarded(&mut self, id: u64) {
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && !t.closing) {
+            tab.discarded = true; tab.loading_until = None;
+            if !matches!(tab.status, TabLoadStatus::Error) { tab.status = TabLoadStatus::Idle; }
+            self.animating = true;
+        }
+    }
+
+    pub fn focus_url_bar(&mut self, focused: bool) {
+        if self.url_focused != focused { self.url_focused = focused; self.cursor_blink_phase = 0.0; self.animating = true; }
+    }
+
+    pub fn push_url_text(&mut self, text: &str) -> bool {
+        if !self.url_focused { return false; }
+        let mut changed = false;
         for ch in text.chars() {
-            if !ch.is_control() {
-                self.address_text.push(ch);
+            if !ch.is_control() { self.url_input.push(ch); changed = true; }
+        }
+        if changed { self.cursor_blink_phase = 0.0; self.animating = true; }
+        changed
+    }
+
+    pub fn backspace_url(&mut self) -> bool {
+        if self.url_focused && self.url_input.pop().is_some() { self.cursor_blink_phase = 0.0; self.animating = true; true } else { false }
+    }
+
+    pub fn clear_url_input(&mut self) -> bool {
+        if self.url_focused && !self.url_input.is_empty() { self.url_input.clear(); self.cursor_blink_phase = 0.0; self.animating = true; true } else { false }
+    }
+
+    pub fn commit_url_input(&mut self, now: Instant) -> Option<(u64, String)> {
+        let normalized = normalize_url_or_search(&self.url_input)?;
+        let id = self.active_tab_id;
+        if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id && !t.closing) {
+            tab.url = normalized.clone(); tab.status = TabLoadStatus::Loading; tab.discarded = false;
+            tab.last_active = now; tab.loading_until = Some(now + Duration::from_millis(850));
+        }
+        self.url_input = normalized.clone(); self.url_focused = false; self.animating = true;
+        Some((id, normalized))
+    }
+
+    fn url_bar_rect(&self, viewport_w: f32) -> (f32, f32) {
+        let w = (viewport_w - URL_MARGIN * 2.0 - BADGE_W - GAP).max(120.0);
+        (URL_MARGIN, w)
+    }
+
+    fn hit_test_plus(&self, x: f32, y: f32) -> bool {
+        (self.plus_anim_x..=self.plus_anim_x + PLUS_W).contains(&x) && (PLUS_Y..=PLUS_Y + PLUS_H).contains(&y)
+    }
+
+    fn hit_test_url_bar(&self, x: f32, y: f32, viewport_w: f32) -> bool {
+        let (ux, uw) = self.url_bar_rect(viewport_w);
+        (ux..=ux + uw).contains(&x) && (URL_BAR_Y..=URL_BAR_Y + URL_BAR_H).contains(&y)
+    }
+
+    fn close_btn_visible(&self, tab: &TabItem) -> bool {
+        tab.anim_w >= 72.0 || tab.id == self.active_tab_id || self.hover_tab_id == Some(tab.id)
+    }
+
+    fn hit_test_tab(&self, x: f32, y: f32) -> (Option<u64>, Option<u64>) {
+        if !(8.0..=TAB_BAR_H - 4.0).contains(&y) { return (None, None); }
+        for tab in self.tabs.iter().filter(|t| !t.closing) {
+            if (tab.anim_x..=tab.anim_x + tab.anim_w).contains(&x) {
+                let show_close = self.close_btn_visible(tab);
+                if show_close && x >= tab.anim_x + tab.anim_w - 28.0 && x <= tab.anim_x + tab.anim_w - 2.0 && (12.0..=42.0).contains(&y) {
+                    return (Some(tab.id), Some(tab.id));
+                }
+                return (Some(tab.id), None);
             }
         }
+        (None, None)
     }
 
-    pub fn backspace_address_text(&mut self) {
-        if self.address_focused {
-            self.address_text.pop();
-        }
-    }
-
-    pub fn add_tab(&mut self, url: Option<&str>) -> usize {
-        if self.tabs.len() >= MAX_TABS {
-            return self.active_tab;
-        }
-        let target = url.unwrap_or(DEFAULT_URL);
-        self.tabs.push(TabEntry::new(target));
-        self.active_tab = self.tabs.len() - 1;
-        self.address_focused = false;
-        self.address_text = target.to_owned();
-        self.active_tab
-    }
-
-    pub fn close_tab(&mut self, index: usize) -> bool {
-        if index >= self.tabs.len() {
-            return false;
-        }
-        if self.tabs.len() == 1 {
-            self.tabs[0] = TabEntry::new(DEFAULT_URL);
-            self.active_tab = 0;
-            self.address_focused = false;
-            self.address_text = DEFAULT_URL.to_owned();
-            return true;
-        }
-        self.tabs.remove(index);
-        if self.active_tab >= self.tabs.len() {
-            self.active_tab = self.tabs.len() - 1;
-        } else if index < self.active_tab {
-            self.active_tab -= 1;
-        }
-        self.address_focused = false;
-        self.address_text = self.active_url().to_owned();
-        true
-    }
-
-    pub fn select_tab(&mut self, index: usize) -> bool {
-        if index < self.tabs.len() {
-            self.active_tab = index;
-            self.address_focused = false;
-            self.address_text = self.active_url().to_owned();
-            return true;
-        }
-        false
-    }
-
-    pub fn on_scroll(&mut self, delta_y: f32) {
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            tab.velocity_y += delta_y * 30.0;
-        }
-    }
-
-    pub fn is_animating(&self) -> bool {
-        let any_vel = self.tabs.iter().any(|t| t.velocity_y.abs() > 0.15);
-        let any_open = self.tabs.iter().any(|t| (t.open_anim - 1.0).abs() > 0.01);
-        let any_loading = self.tabs.iter().any(|t| t.status == TabLoadStatus::Loading);
-        any_vel || any_open || any_loading || self.address_focused
-    }
-
-    fn compute_chrome_layout(&self, viewport_w: f32) -> ChromeLayout {
-        let tab_bar_h = 46.0;
-        let nav_bar_h = 54.0;
-        let gap = 8.0;
-        let add_w = 38.0;
-        let add_x = (viewport_w - gap - add_w).max(gap);
-        let add_rect = [add_x, 7.0, add_w, tab_bar_h - 14.0];
-
-        let count = self.tabs.len().max(1);
-        let usable_w = (add_x - gap * (count as f32 + 1.0)).max(72.0);
-        let tab_w = usable_w / count as f32;
-
-        let mut tab_rects = Vec::with_capacity(count);
-        let mut close_rects = Vec::with_capacity(count);
-        for i in 0..count {
-            let x = gap + i as f32 * (tab_w + gap);
-            let y = 7.0;
-            let h = tab_bar_h - 14.0;
-            tab_rects.push([x, y, tab_w, h]);
-            let close_size = 16.0;
-            let close_x = (x + tab_w - close_size - 8.0).max(x);
-            let close_y = y + (h - close_size) * 0.5;
-            close_rects.push([close_x, close_y, close_size, close_size]);
-        }
-
-        let nav_y = tab_bar_h + 7.0;
-        let btn_h = nav_bar_h - 14.0;
-        let home_rect = [14.0, nav_y, 38.0, btn_h];
-        let reload_rect = [60.0, nav_y, 38.0, btn_h];
-        let addr_x = 108.0;
-        let addr_w = (viewport_w - addr_x - 14.0).max(120.0);
-        let address_rect = [addr_x, nav_y, addr_w, btn_h];
-
-        ChromeLayout {
-            tab_bar_h,
-            nav_bar_h,
-            home_rect,
-            reload_rect,
-            address_rect,
-            add_rect,
-            tab_rects,
-            close_rects,
-        }
-    }
-
-    fn point_in_rect(px: f32, py: f32, r: [f32; 4]) -> bool {
-        px >= r[0] && px <= r[0] + r[2] && py >= r[1] && py <= r[1] + r[3]
-    }
-
-    pub fn on_cursor_move(&mut self, x: f32, y: f32, viewport_w: f32) {
+    pub fn on_cursor_move(&mut self, x: f32, y: f32, viewport_w: f32) -> bool {
         self.cursor_pos = [x, y];
-        let layout = self.compute_chrome_layout(viewport_w);
-        self.hover_add = Self::point_in_rect(x, y, layout.add_rect);
-        self.hover_home = Self::point_in_rect(x, y, layout.home_rect);
-        self.hover_reload = Self::point_in_rect(x, y, layout.reload_rect);
-        self.hover_bar = Self::point_in_rect(x, y, layout.address_rect);
-        self.hover_close = None;
-        self.hover_tab = None;
-
-        for (i, r) in layout.close_rects.iter().enumerate() {
-            if Self::point_in_rect(x, y, *r) {
-                self.hover_close = Some(i);
-                return;
-            }
-        }
-        for (i, r) in layout.tab_rects.iter().enumerate() {
-            if Self::point_in_rect(x, y, *r) {
-                self.hover_tab = Some(i);
-                return;
-            }
-        }
+        let prev = (self.hover_tab_id, self.hover_close_id, self.hover_plus, self.hover_url_bar);
+        self.hover_plus = self.hit_test_plus(x, y);
+        if self.hover_plus { self.hover_tab_id = None; self.hover_close_id = None; }
+        else { let (ht, hc) = self.hit_test_tab(x, y); self.hover_tab_id = ht; self.hover_close_id = hc; }
+        self.hover_url_bar = self.hit_test_url_bar(x, y, viewport_w);
+        let changed = prev != (self.hover_tab_id, self.hover_close_id, self.hover_plus, self.hover_url_bar);
+        if changed { self.animating = true; }
+        changed
     }
 
     pub fn on_click(&mut self, x: f32, y: f32, viewport_w: f32) -> ClickAction {
         self.cursor_pos = [x, y];
-        let layout = self.compute_chrome_layout(viewport_w);
-
-        if Self::point_in_rect(x, y, layout.add_rect) {
-            let idx = self.add_tab(Some(DEFAULT_URL));
-            return ClickAction::AddTab(idx);
-        }
-        if Self::point_in_rect(x, y, layout.home_rect) {
-            self.address_focused = false;
-            self.address_text = DEFAULT_URL.to_owned();
-            if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-                tab.url = DEFAULT_URL.to_owned();
-            }
-            return ClickAction::GoHome;
-        }
-        if Self::point_in_rect(x, y, layout.reload_rect) {
-            self.address_focused = false;
-            return ClickAction::Reload;
-        }
-        if Self::point_in_rect(x, y, layout.address_rect) {
-            self.focus_address_bar();
-            return ClickAction::FocusAddressBar;
-        }
-        for (i, r) in layout.close_rects.iter().enumerate() {
-            if Self::point_in_rect(x, y, *r) {
-                self.close_tab(i);
-                return ClickAction::CloseTab;
-            }
-        }
-        for (i, r) in layout.tab_rects.iter().enumerate() {
-            if Self::point_in_rect(x, y, *r) {
-                self.select_tab(i);
-                return ClickAction::SwitchTab(i);
-            }
-        }
-        self.address_focused = false;
+        if self.hit_test_plus(x, y) { self.animating = true; return ClickAction::NewTab; }
+        let (ht, hc) = self.hit_test_tab(x, y);
+        if let Some(cid) = hc { self.animating = true; return ClickAction::TabClose(cid); }
+        if let Some(tid) = ht { self.url_focused = false; self.animating = true; return ClickAction::TabSwitched(tid); }
+        if self.hit_test_url_bar(x, y, viewport_w) { self.focus_url_bar(true); return ClickAction::UrlBarFocused; }
+        self.focus_url_bar(false);
         ClickAction::None
     }
 
-    pub fn tick(&mut self, dt: f32, fps_budget: u32, viewport_w: f32, viewport_h: f32) {
-        if fps_budget == 0 {
-            return;
-        }
-        let blend = (1.0 - (-18.0 * dt).exp()).clamp(0.0, 1.0);
+    pub fn tick(&mut self, dt: f32, fps_budget: u32, viewport_w: f32, now: Instant) {
+        if fps_budget == 0 { return; }
+        let k_pos = 1.0 - (-18.0 * dt).exp();
+        let k_fast = 1.0 - (-22.0 * dt).exp();
+        let open_count = self.open_tab_count();
+        let avail = (viewport_w - GAP * 2.0 - PLUS_W - GAP).max(80.0);
+        let target_w = ((avail - GAP * (open_count.saturating_sub(1) as f32)) / open_count as f32).clamp(48.0, 240.0);
+        let mut running_x = GAP;
+        let mut active_tx = GAP;
+        let mut active_tw = target_w;
+        let mut still_anim = false;
+
         for tab in &mut self.tabs {
-            tab.open_anim += (1.0 - tab.open_anim) * blend;
-            tab.scroll_y += tab.velocity_y * dt;
-            tab.velocity_y *= (-11.0 * dt).exp();
-            if tab.velocity_y.abs() < 0.15 {
-                tab.velocity_y = 0.0;
+            if let Some(until) = tab.loading_until && now >= until {
+                tab.loading_until = None;
+                if matches!(tab.status, TabLoadStatus::Loading) { tab.status = TabLoadStatus::Loaded(200); }
             }
-            match tab.status {
-                TabLoadStatus::Loading => {
-                    tab.progress = (tab.progress + dt * 0.45).min(0.92);
-                }
-                TabLoadStatus::Loaded(_) => {
-                    tab.progress += (1.0 - tab.progress) * blend;
-                }
-                _ => {}
+            if tab.closing {
+                tab.anim_open += (0.0 - tab.anim_open) * k_fast;
+                tab.anim_w += (0.0 - tab.anim_w) * k_fast;
+                if tab.anim_open > 0.02 || tab.anim_w > 6.0 { still_anim = true; }
+                continue;
             }
+            let tx = running_x;
+            running_x += target_w + GAP;
+            if !tab.initialized { tab.anim_x = tx; tab.anim_w = (target_w * 0.15).max(16.0); tab.anim_open = 0.0; tab.initialized = true; }
+            tab.anim_x += (tx - tab.anim_x) * k_pos;
+            tab.anim_w += (target_w - tab.anim_w) * k_pos;
+            tab.anim_open += (1.0 - tab.anim_open) * k_pos;
+            let hover_target = if self.hover_tab_id == Some(tab.id) { 1.0 } else { 0.0 };
+            let close_target = if self.hover_close_id == Some(tab.id) { 1.0 } else { 0.0 };
+            tab.anim_hover += (hover_target - tab.anim_hover) * k_fast;
+            tab.anim_close_hover += (close_target - tab.anim_close_hover) * k_fast;
+            if (tx - tab.anim_x).abs() > 0.3 || (target_w - tab.anim_w).abs() > 0.3 || (1.0 - tab.anim_open).abs() > 0.01 || (hover_target - tab.anim_hover).abs() > 0.01 || (close_target - tab.anim_close_hover).abs() > 0.01 {
+                still_anim = true;
+            }
+            if tab.id == self.active_tab_id { active_tx = tx; active_tw = target_w; }
         }
 
-        let layout = self.compute_chrome_layout(viewport_w);
-        if let Some(r) = layout.tab_rects.get(self.active_tab) {
-            self.indicator_x += (r[0] - self.indicator_x) * blend;
-            self.indicator_w += (r[2] - self.indicator_w) * blend;
-        }
+        self.tabs.retain(|t| !(t.closing && t.anim_open <= 0.02 && t.anim_w <= 6.0));
+        self.active_pill_x += (active_tx - self.active_pill_x) * k_pos;
+        self.active_pill_w += (active_tw - self.active_pill_w) * k_pos;
+        let plus_target_x = running_x.min(viewport_w - GAP - PLUS_W);
+        self.plus_anim_x += (plus_target_x - self.plus_anim_x) * k_pos;
 
-        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-            let chrome_h = layout.tab_bar_h + layout.nav_bar_h;
-            let card_h = 112.0;
-            let card_gap = 14.0;
-            let total_cards = tab.card_count.max(1);
-            let content_h = total_cards as f32 * (card_h + card_gap);
-            let visible_h = (viewport_h - chrome_h - 32.0).max(card_h);
-            let min_scroll = -(content_h - visible_h).max(0.0);
-            if tab.scroll_y > 0.0 {
-                tab.scroll_y = 0.0;
-                tab.velocity_y = 0.0;
-            } else if tab.scroll_y < min_scroll {
-                tab.scroll_y = min_scroll;
-                tab.velocity_y = 0.0;
-            }
-        }
+        let ph_t = if self.hover_plus { 1.0 } else { 0.0 };
+        let uh_t = if self.hover_url_bar { 1.0 } else { 0.0 };
+        let uf_t = if self.url_focused { 1.0 } else { 0.0 };
+        self.plus_hover_anim += (ph_t - self.plus_hover_anim) * k_fast;
+        self.url_hover_anim += (uh_t - self.url_hover_anim) * k_fast;
+        self.url_focus_anim += (uf_t - self.url_focus_anim) * k_fast;
 
-        self.pulse_phase = (self.pulse_phase + dt * 3.4) % 62.83185;
+        if (active_tx - self.active_pill_x).abs() > 0.3 || (active_tw - self.active_pill_w).abs() > 0.3 || (plus_target_x - self.plus_anim_x).abs() > 0.3 || (ph_t - self.plus_hover_anim).abs() > 0.01 || (uh_t - self.url_hover_anim).abs() > 0.01 || (uf_t - self.url_focus_anim).abs() > 0.01 {
+            still_anim = true;
+        }
+        if self.url_focused { self.cursor_blink_phase = (self.cursor_blink_phase + dt) % 1.0; still_anim = true; } else { self.cursor_blink_phase = 0.0; }
+        let active_loading = self.active_tab().is_some_and(|t| matches!(t.status, TabLoadStatus::Loading));
+        if active_loading { self.loading_phase = (self.loading_phase + dt * 1.15) % 1.0; still_anim = true; } else { self.loading_phase = 0.0; }
+        self.animating = still_anim;
     }
 
-    pub fn set_tab_loading(&mut self, tab_index: usize) {
-        if let Some(tab) = self.tabs.get_mut(tab_index) {
-            tab.status = TabLoadStatus::Loading;
-            tab.progress = 0.2;
-        }
-    }
+    pub fn build_ui_instances(&mut self, viewport_w: f32, live_count: usize) -> &[RectInstance] {
+        self.rect_buf.clear();
+        self.rect_buf.push(RectInstance { pos: [0.0, 0.0], size: [viewport_w, CHROME_H], radius: 0.0, _pad: 0.0, color: [0.07, 0.08, 0.11, 1.0] });
+        self.rect_buf.push(RectInstance { pos: [0.0, CHROME_H - 1.0], size: [viewport_w, 1.0], radius: 0.0, _pad: 0.0, color: [0.18, 0.21, 0.29, 1.0] });
 
-    pub fn apply_page_summary(&mut self, tab_index: usize, status: u16, card_count: usize) {
-        if let Some(tab) = self.tabs.get_mut(tab_index) {
-            tab.status = TabLoadStatus::Loaded(status);
-            tab.card_count = card_count.clamp(1, 24);
-            tab.progress = 1.0;
-        }
-    }
-
-    pub fn set_tab_error(&mut self, tab_index: usize) {
-        if let Some(tab) = self.tabs.get_mut(tab_index) {
-            tab.status = TabLoadStatus::Error;
-            tab.card_count = 1;
-            tab.progress = 1.0;
-        }
-    }
-
-    pub fn clear_inactive_tabs(&mut self) {
-        for (i, tab) in self.tabs.iter_mut().enumerate() {
-            if i != self.active_tab {
-                tab.card_count = 0;
-                tab.velocity_y = 0.0;
+        for tab in &self.tabs {
+            let a = tab.anim_open.clamp(0.0, 1.0);
+            if a < 0.02 || tab.anim_w < 6.0 { continue; }
+            let active = tab.id == self.active_tab_id && !tab.closing;
+            let y = 8.0 + (1.0 - a) * 12.0;
+            let h = TAB_BAR_H - 12.0;
+            let base = if active { [0.16, 0.23, 0.34, a] }
+                else if tab.discarded { [0.10 + tab.anim_hover * 0.05, 0.11 + tab.anim_hover * 0.05, 0.16 + tab.anim_hover * 0.06, a * 0.92] }
+                else { [0.11 + tab.anim_hover * 0.06, 0.13 + tab.anim_hover * 0.06, 0.18 + tab.anim_hover * 0.08, a] };
+            self.rect_buf.push(RectInstance { pos: [tab.anim_x, y], size: [tab.anim_w, h], radius: 10.0, _pad: 0.0, color: base });
+            if tab.anim_w >= 36.0 {
+                self.rect_buf.push(RectInstance { pos: [tab.anim_x + 11.0, y + 15.0], size: [10.0, 10.0], radius: 5.0, _pad: 0.0, color: status_color(tab.status, tab.discarded, a) });
             }
-        }
-    }
-
-    pub fn build_ui_instances(&self, viewport_w: f32, viewport_h: f32) -> Vec<RectInstance> {
-        let mut rects = Vec::with_capacity(32);
-        let layout = self.compute_chrome_layout(viewport_w);
-        let chrome_h = layout.tab_bar_h + layout.nav_bar_h;
-
-        rects.push(RectInstance {
-            pos: [0.0, 0.0],
-            size: [viewport_w, chrome_h],
-            radius: 0.0,
-            _pad: 0.0,
-            color: [0.05, 0.06, 0.10, 1.0],
-        });
-
-        for (i, tab) in self.tabs.iter().enumerate() {
-            let r = layout.tab_rects[i];
-            let is_active = i == self.active_tab;
-            let is_hover = self.hover_tab == Some(i);
-            let scale = 0.94 + 0.06 * tab.open_anim;
-            let w = r[2] * scale;
-            let x = r[0] + (r[2] - w) * 0.5;
-            let mut color = match tab.status {
-                TabLoadStatus::Error => [0.58, 0.18, 0.24, 1.0],
-                TabLoadStatus::Loaded(_) if is_active => [0.14, 0.36, 0.62, 1.0],
-                TabLoadStatus::Loaded(_) => [0.11, 0.18, 0.29, 1.0],
-                TabLoadStatus::Loading => [0.17, 0.30, 0.58, 1.0],
-                TabLoadStatus::Idle if is_active => [0.16, 0.29, 0.52, 1.0],
-                TabLoadStatus::Idle => [0.10, 0.13, 0.19, 1.0],
-            };
-            if is_hover && !is_active {
-                color[0] = (color[0] + 0.07_f32).min(1.0_f32);
-                color[1] = (color[1] + 0.07_f32).min(1.0_f32);
-                color[2] = (color[2] + 0.09_f32).min(1.0_f32);
-            }
-            rects.push(RectInstance {
-                pos: [x, r[1]],
-                size: [w, r[3]],
-                radius: 11.0,
-                _pad: 0.0,
-                color,
-            });
-
-            let c = layout.close_rects[i];
-            rects.push(RectInstance {
-                pos: [c[0], c[1]],
-                size: [c[2], c[3]],
-                radius: 6.0,
-                _pad: 0.0,
-                color: if self.hover_close == Some(i) {
-                    [0.92, 0.30, 0.38, 1.0]
-                } else {
-                    [0.85, 0.90, 0.98, 0.28]
-                },
-            });
-        }
-
-        rects.push(RectInstance {
-            pos: [self.indicator_x, layout.tab_bar_h - 3.0],
-            size: [self.indicator_w, 3.0],
-            radius: 1.5,
-            _pad: 0.0,
-            color: [0.32, 0.78, 1.0, 1.0],
-        });
-
-        let a = layout.add_rect;
-        rects.push(RectInstance {
-            pos: [a[0], a[1]],
-            size: [a[2], a[3]],
-            radius: 11.0,
-            _pad: 0.0,
-            color: if self.hover_add {
-                [0.24, 0.62, 0.96, 1.0]
-            } else {
-                [0.14, 0.20, 0.30, 1.0]
-            },
-        });
-
-        let h = layout.home_rect;
-        rects.push(RectInstance {
-            pos: [h[0], h[1]],
-            size: [h[2], h[3]],
-            radius: 11.0,
-            _pad: 0.0,
-            color: if self.hover_home {
-                [0.22, 0.48, 0.78, 1.0]
-            } else {
-                [0.12, 0.16, 0.24, 1.0]
-            },
-        });
-
-        let rl = layout.reload_rect;
-        rects.push(RectInstance {
-            pos: [rl[0], rl[1]],
-            size: [rl[2], rl[3]],
-            radius: 11.0,
-            _pad: 0.0,
-            color: if self.hover_reload {
-                [0.22, 0.48, 0.78, 1.0]
-            } else {
-                [0.12, 0.16, 0.24, 1.0]
-            },
-        });
-
-        let ad = layout.address_rect;
-        rects.push(RectInstance {
-            pos: [ad[0], ad[1]],
-            size: [ad[2], ad[3]],
-            radius: 13.0,
-            _pad: 0.0,
-            color: if self.address_focused {
-                [0.14, 0.22, 0.36, 1.0]
-            } else if self.hover_bar {
-                [0.13, 0.18, 0.28, 1.0]
-            } else {
-                [0.09, 0.12, 0.19, 1.0]
-            },
-        });
-
-        if let Some(tab) = self.tabs.get(self.active_tab) {
-            let pw = (ad[2] * tab.progress).clamp(0.0, ad[2]);
-            if pw > 1.0 {
-                let p_color = match tab.status {
-                    TabLoadStatus::Error => [0.95, 0.32, 0.40, 0.9],
-                    TabLoadStatus::Loaded(_) => [0.25, 0.88, 0.72, 0.85],
-                    _ => [0.36, 0.76, 1.0, 0.9],
-                };
-                rects.push(RectInstance {
-                    pos: [ad[0], ad[1] + ad[3] - 3.0],
-                    size: [pw, 3.0],
-                    radius: 1.5,
-                    _pad: 0.0,
-                    color: p_color,
-                });
-            }
-
-            if self.address_focused {
-                let blink = 0.45 + 0.55 * (self.pulse_phase * 2.0).sin().abs();
-                let caret_x = (ad[0] + 18.0 + (self.address_text.chars().count() as f32 * 7.2))
-                    .min(ad[0] + ad[2] - 18.0);
-                rects.push(RectInstance {
-                    pos: [caret_x, ad[1] + 10.0],
-                    size: [2.5, ad[3] - 20.0],
-                    radius: 1.0,
-                    _pad: 0.0,
-                    color: [0.42, 0.86, 1.0, blink],
-                });
-            }
-
-            let margin_x = 28.0;
-            let card_w = (viewport_w - margin_x * 2.0).max(200.0);
-            let card_h = 112.0;
-            let card_gap = 14.0;
-            let base_y = chrome_h + 22.0 + tab.scroll_y;
-            let count = tab.card_count.max(1);
-
-            for i in 0..count {
-                let y = base_y + i as f32 * (card_h + card_gap);
-                if y + card_h < chrome_h || y > viewport_h {
-                    continue;
-                }
-                let enter = (tab.open_anim - i as f32 * 0.035).clamp(0.0, 1.0);
-                let slide_x = (1.0 - enter) * 24.0;
-                let shift = (i as f32 * 0.35 + self.pulse_phase * 0.14).sin() * 0.025;
-                let color = match tab.status {
-                    TabLoadStatus::Error => [0.34, 0.13, 0.18, enter],
-                    TabLoadStatus::Loaded(_) => [
-                        (0.11 + shift).clamp(0.0, 1.0),
-                        (0.24 - shift * 0.5).clamp(0.0, 1.0),
-                        (0.39 + shift).clamp(0.0, 1.0),
-                        enter,
-                    ],
-                    TabLoadStatus::Loading => [
-                        (0.14 + shift).clamp(0.0, 1.0),
-                        (0.21 + shift).clamp(0.0, 1.0),
-                        (0.34 + shift).clamp(0.0, 1.0),
-                        enter,
-                    ],
-                    TabLoadStatus::Idle => [
-                        (0.12 + shift).clamp(0.0, 1.0),
-                        (0.16 - shift * 0.5).clamp(0.0, 1.0),
-                        (0.26 + shift).clamp(0.0, 1.0),
-                        enter,
-                    ],
-                };
-                rects.push(RectInstance {
-                    pos: [margin_x + slide_x, y],
-                    size: [card_w, card_h],
-                    radius: 16.0,
-                    _pad: 0.0,
-                    color,
-                });
+            if self.close_btn_visible(tab) && tab.anim_w >= 46.0 {
+                let cb_a = a * (0.16 + tab.anim_hover * 0.22 + tab.anim_close_hover * 0.62).clamp(0.0, 1.0);
+                let cb_col = [0.26 + tab.anim_close_hover * 0.56, 0.29 - tab.anim_close_hover * 0.07, 0.38 - tab.anim_close_hover * 0.10, cb_a];
+                self.rect_buf.push(RectInstance { pos: [tab.anim_x + tab.anim_w - 26.0, y + 9.0], size: [20.0, 22.0], radius: 6.0, _pad: 0.0, color: cb_col });
             }
         }
 
-        rects
+        let pill_w = (self.active_pill_w - 24.0).max(8.0);
+        self.rect_buf.push(RectInstance { pos: [self.active_pill_x + 12.0, TAB_BAR_H - 6.0], size: [pill_w, 3.0], radius: 1.5, _pad: 0.0, color: [0.28, 0.80, 0.72, 0.96] });
+
+        let pb = 0.12 + self.plus_hover_anim * 0.10;
+        self.rect_buf.push(RectInstance { pos: [self.plus_anim_x, PLUS_Y], size: [PLUS_W, PLUS_H], radius: 10.0, _pad: 0.0, color: [pb, pb + 0.02, pb + 0.07, 1.0] });
+        let pc = [0.78 + self.plus_hover_anim * 0.22, 0.84 + self.plus_hover_anim * 0.16, 0.94 + self.plus_hover_anim * 0.06, 1.0];
+        let cx = self.plus_anim_x + PLUS_W * 0.5;
+        let cy = PLUS_Y + PLUS_H * 0.5;
+        self.rect_buf.push(RectInstance { pos: [cx - 6.5, cy - 1.2], size: [13.0, 2.4], radius: 1.2, _pad: 0.0, color: pc });
+        self.rect_buf.push(RectInstance { pos: [cx - 1.2, cy - 6.5], size: [2.4, 13.0], radius: 1.2, _pad: 0.0, color: pc });
+
+        let (ux, uw) = self.url_bar_rect(viewport_w);
+        if self.url_focus_anim > 0.01 {
+            self.rect_buf.push(RectInstance { pos: [ux - 2.0, URL_BAR_Y - 2.0], size: [uw + 4.0, URL_BAR_H + 4.0], radius: 12.0, _pad: 0.0, color: [0.28, 0.78, 0.74, 0.78 * self.url_focus_anim] });
+        }
+        let ur = 0.11 + self.url_hover_anim * 0.03 + self.url_focus_anim * 0.05;
+        let ug = 0.13 + self.url_hover_anim * 0.03 + self.url_focus_anim * 0.06;
+        let ub = 0.19 + self.url_hover_anim * 0.04 + self.url_focus_anim * 0.09;
+        self.rect_buf.push(RectInstance { pos: [ux, URL_BAR_Y], size: [uw, URL_BAR_H], radius: 10.0, _pad: 0.0, color: [ur, ug, ub, 1.0] });
+
+        let (act_status, act_disc, act_loading) = self.active_tab().map(|t| (t.status, t.discarded, matches!(t.status, TabLoadStatus::Loading))).unwrap_or((TabLoadStatus::Idle, false, false));
+        self.rect_buf.push(RectInstance { pos: [ux + 12.0, URL_BAR_Y + 14.0], size: [12.0, 12.0], radius: 6.0, _pad: 0.0, color: status_color(act_status, act_disc, 1.0) });
+
+        if self.url_focused && self.cursor_blink_phase < 0.55 {
+            let max_chars = ((uw - 48.0) / 12.0).floor().max(1.0) as usize;
+            let shown_len = self.url_input.chars().count().min(max_chars);
+            let caret_x = ux + 34.0 + shown_len as f32 * 12.0 + 1.0;
+            self.rect_buf.push(RectInstance { pos: [caret_x, URL_BAR_Y + 10.0], size: [2.0, 20.0], radius: 1.0, _pad: 0.0, color: [0.42, 0.92, 0.86, 1.0] });
+        }
+
+        if act_loading {
+            let beam_w = (uw * 0.28).max(48.0);
+            let t = self.loading_phase % 1.0;
+            let bx = ux + (uw + beam_w) * t - beam_w;
+            let left = bx.max(ux + 6.0);
+            let right = (bx + beam_w).min(ux + uw - 6.0);
+            if right > left {
+                self.rect_buf.push(RectInstance { pos: [left, URL_BAR_Y + URL_BAR_H - 3.0], size: [right - left, 2.5], radius: 1.25, _pad: 0.0, color: [0.30, 0.85, 0.78, 0.95] });
+            }
+        }
+
+        let bx = ux + uw + GAP;
+        let open_n = self.open_tab_count();
+        let ram_color = if live_count < open_n { [0.14, 0.22, 0.26, 1.0] } else { [0.11, 0.14, 0.20, 1.0] };
+        self.rect_buf.push(RectInstance { pos: [bx, URL_BAR_Y], size: [BADGE_W, URL_BAR_H], radius: 10.0, _pad: 0.0, color: ram_color });
+        &self.rect_buf
     }
+
+    pub fn build_glyph_instances(&mut self, viewport_w: f32, live_count: usize) -> &[GlyphInstance] {
+        self.glyph_buf.clear();
+        for tab in &self.tabs {
+            let a = tab.anim_open.clamp(0.0, 1.0);
+            if a < 0.08 || tab.anim_w < 38.0 { continue; }
+            let y = 8.0 + (1.0 - a) * 12.0;
+            let show_close = self.close_btn_visible(tab);
+            let text_max = if show_close { tab.anim_w - 58.0 } else { tab.anim_w - 30.0 };
+            if text_max >= 12.0 {
+                let col = if tab.id == self.active_tab_id { [0.95, 0.98, 1.0, a] } else if tab.discarded { [0.64, 0.68, 0.78, a] } else { [0.82, 0.86, 0.93, a] };
+                let label = if tab.title.trim().is_empty() { "TAB" } else { tab.title.as_str() };
+                push_ascii_line(&mut self.glyph_buf, label, tab.anim_x + 28.0, y + 13.5, 1.85, text_max, col);
+            }
+            if show_close && tab.anim_w >= 46.0 {
+                let x_col = [0.85 + tab.anim_close_hover * 0.15, 0.88 + tab.anim_close_hover * 0.12, 0.94 + tab.anim_close_hover * 0.06, a];
+                push_ascii_line(&mut self.glyph_buf, "X", tab.anim_x + tab.anim_w - 20.5, y + 14.0, 1.7, 16.0, x_col);
+            }
+        }
+
+        let (ux, uw) = self.url_bar_rect(viewport_w);
+        let max_w = (uw - 48.0).max(60.0);
+        let max_chars = (max_w / 12.0).floor().max(1.0) as usize;
+        let shown: String = if self.url_focused {
+            let count = self.url_input.chars().count();
+            self.url_input.chars().skip(count.saturating_sub(max_chars)).collect()
+        } else {
+            self.url_input.chars().take(max_chars).collect()
+        };
+        push_ascii_line(&mut self.glyph_buf, &shown, ux + 34.0, URL_BAR_Y + 13.0, 2.0, max_w, [0.96, 0.98, 1.0, 1.0]);
+
+        let bx = ux + uw + GAP;
+        let open_n = self.open_tab_count();
+        let badge = format!("{live_count}/{open_n} RAM");
+        let b_col = if live_count < open_n { [0.45, 0.88, 0.82, 1.0] } else { [0.72, 0.78, 0.88, 1.0] };
+        push_ascii_line(&mut self.glyph_buf, &badge, bx + 13.0, URL_BAR_Y + 14.5, 1.55, BADGE_W - 20.0, b_col);
+        &self.glyph_buf
+    }
+}
+
+fn push_ascii_line(out: &mut Vec<GlyphInstance>, text: &str, x: f32, y: f32, scale: f32, max_w: f32, color: [f32; 4]) {
+    let cols = 16.0_f32;
+    let rows = 6.0_f32;
+    let gw = 5.0_f32;
+    let gh = 7.0_f32;
+    let adv = (gw + 1.0) * scale;
+    let mut cx = x;
+    for ch in text.bytes() {
+        if cx + gw * scale > x + max_w { break; }
+        let code = if (32..=127).contains(&ch) { ch } else { b'?' };
+        let idx = (code - 32) as f32;
+        let gx = idx % cols;
+        let gy = (idx / cols).floor();
+        out.push(GlyphInstance {
+            pos: [cx, y],
+            size: [gw * scale, gh * scale],
+            uv_min: [(gx * gw) / (cols * gw), (gy * gh) / (rows * gh)],
+            uv_max: [((gx + 1.0) * gw) / (cols * gw), ((gy + 1.0) * gh) / (rows * gh)],
+            color,
+        });
+        cx += adv;
+    }
+}
+
+fn status_color(status: TabLoadStatus, discarded: bool, alpha: f32) -> [f32; 4] {
+    if discarded { return [0.55, 0.48, 0.86, alpha]; }
+    match status {
+        TabLoadStatus::Error => [0.88, 0.28, 0.32, alpha],
+        TabLoadStatus::Loaded(_) => [0.24, 0.80, 0.64, alpha],
+        TabLoadStatus::Loading => [0.94, 0.74, 0.24, alpha],
+        TabLoadStatus::Idle => [0.46, 0.54, 0.68, alpha],
+    }
+}
+
+fn normalize_url_or_search(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() { return Some(GOOGLE_HOME.into()); }
+    if t.starts_with("http://") || t.starts_with("https://") { return Some(t.into()); }
+    if !t.contains(char::is_whitespace) && (t.contains('.') || t.eq_ignore_ascii_case("localhost")) {
+        return Some(format!("https://{t}"));
+    }
+    let enc: String = t.bytes().flat_map(|b| match b {
+        b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => vec![b as char],
+        b' ' => vec!['+'],
+        _ => format!("%{b:02X}").chars().collect(),
+    }).collect();
+    Some(format!("https://www.google.com/search?q={enc}"))
 }

@@ -93,8 +93,8 @@ fn vs_glyph(@builtin(vertex_index) vid: u32, inst: GlyphIn) -> GlyphOut {
 
 @fragment
 fn fs_glyph(in: GlyphOut) -> @location(0) vec4<f32> {
-    let sample = textureSample(font_tex, font_sampler, in.uv);
-    let a = sample.a * in.color.a;
+    let cov = textureSample(font_tex, font_sampler, in.uv).r;
+    let a = cov * in.color.a;
     if (a < 0.05) {
         discard;
     }
